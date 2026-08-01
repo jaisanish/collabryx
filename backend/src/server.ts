@@ -1,150 +1,256 @@
 /**
  * server.ts
- * 
- * This is the main entry point for the backend of Collabryx.
- * It sets up the Express application, configures middleware (like CORS and JSON body parsing),
- * connects to MongoDB, and initializes Socket.IO for real-time bidirectional communication.
+ *
+ * Entry point: Express app, Socket.IO server, MongoDB connection.
+ *
+ * Socket.IO handlers are defined inline here rather than in a separate module, by
+ * convention for this codebase — new real-time events belong alongside the three below,
+ * and each mutating event must both broadcast to the room AND persist, because the socket
+ * layer is only live propagation while MongoDB is the source of truth on reload.
  */
 
 import express, { Application, Request, Response, NextFunction } from 'express';
 import http from 'http';
-import { Server } from 'socket.io';
+import { Server, Socket } from 'socket.io';
 import cors from 'cors';
-import dotenv from 'dotenv';
 import mongoose from 'mongoose';
+
+import { env } from './config/env';
+import { verifyToken } from './middlewares/authMiddleware';
+import { securityHeaders } from './middlewares/securityHeaders';
 import authRoutes from './routes/authRoutes';
 import workspaceRoutes from './routes/workspaceRoutes';
 import snapshotRoutes from './routes/snapshotRoutes';
 import executorRoutes from './routes/executorRoutes';
 import Workspace from './models/Workspace';
 
-// Load variables from the .env file into process.env so we can access them securely
-dotenv.config();
-
-// Initialize the Express router application
 const app: Application = express();
 
-// Create a standard HTTP server using the Express setup. This is required because Socket.IO
-// needs a direct HTTP server instance to bind its WebSocket engine to, rather than just Express.
+// Socket.IO binds to a raw HTTP server, not to the Express app directly.
 const server = http.createServer(app);
 
-// Setup Socket.IO for real-time collaboration features (like the synchronous code editor)
 const io = new Server(server, {
-  cors: {
-    origin: '*', // Allows connections from any frontend origin. (Should be restricted to actual frontend URL in production!)
-    methods: ['GET', 'POST']
-  }
+  cors: { origin: '*', methods: ['GET', 'POST'] }
 });
 
-// Middleware configuration:
-// 1. cors(): Allows our frontend React app (running on a different port) to make API calls here
-// 2. express.json(): Automatically parses incoming JSON request bodies into JS objects (req.body)
+app.use(securityHeaders);
 app.use(cors());
-app.use(express.json());
 
-// A simple health-check API endpoint to verify the server is running
-app.get('/api/health', (req: Request, res: Response) => {
+// Bounded body size. The editor sends whole documents, but 1MB is far above any real one
+// and stops a large payload from being an easy way to pressure the process.
+app.use(express.json({ limit: '1mb' }));
+
+// Behind Nginx, so trust one proxy hop — otherwise every client appears to come from
+// 127.0.0.1 and the rate limiter buckets the entire internet together.
+app.set('trust proxy', 1);
+
+app.get('/api/health', (_req: Request, res: Response) => {
   res.status(200).json({ status: 'ok', message: 'Collabryx backend is running.' });
 });
 
-// Authentication Routes
-// All routes defined in authRoutes will be prefixed with /api/auth
 app.use('/api/auth', authRoutes);
-
-// Workspace Routes
-// Protected routes for managing and joining collaborative coding workspaces
 app.use('/api/workspaces', workspaceRoutes);
-
-// Snapshot Routes
 app.use('/api/snapshots', snapshotRoutes);
-
-// Code Execution Routes
 app.use('/api/execute', executorRoutes);
 
-// Socket.IO Connection Handler
-// It listens for every new client connection and sets up their specific socket events
-io.on('connection', (socket) => {
-  console.log(`📡 User connected with socket ID: ${socket.id}`);
-  
-  // 1. Join Room: Place the user into a specific socket room based on the workspace ID.
-  // This ensures that broadcasting is isolated to users viewing the same document.
-  socket.on('join-workspace', (workspaceId: string) => {
-    socket.join(workspaceId);
-    console.log(`👤 Socket ${socket.id} joined workspace room: ${workspaceId}`);
-  });
+/* ------------------------------------------------------------------------------------
+ * Durable-write coalescing
+ *
+ * The editor emits the full document on every keystroke. Broadcasting that is cheap
+ * (in-memory fan-out) and must stay immediate, or collaboration stops feeling live.
+ * Persisting it was NOT cheap: the previous code issued one full-document
+ * findByIdAndUpdate to Atlas per keystroke, so a 2,000-line file meant a complete
+ * document write per character typed.
+ *
+ * The split: broadcast every event, but flush to MongoDB at most once per interval per
+ * workspace, always writing the most recent content. Bounded write rate, and the only
+ * cost is that a crash can lose up to PERSIST_INTERVAL_MS of typing.
+ * ---------------------------------------------------------------------------------- */
 
-  // 2. Code Change: Listen for real-time cursor/code updates from clients.
-  socket.on('code-change', async (data: { workspaceId: string, newCode: string }) => {
-    const { workspaceId, newCode } = data;
-    
-    // Broadcast the new code to everyone ELSE currently in that room to keep them in sync
-    socket.to(workspaceId).emit('code-change', newCode);
+const pendingCode = new Map<string, string>();
+const pendingLanguage = new Map<string, string>();
+const flushTimers = new Map<string, NodeJS.Timeout>();
 
-    try {
-      // Save the latest code snapshot directly to the database.
-      // This ensures that when new users join or the server restarts, the latest state is preserved.
-      await Workspace.findByIdAndUpdate(workspaceId, { code: newCode });
-    } catch (err) {
-      console.error(`Failed to push code to database for workspace ${workspaceId}:`, err);
-    }
-  });
+const flushWorkspace = async (workspaceId: string): Promise<void> => {
+  flushTimers.delete(workspaceId);
 
-  // 3. Language Change: Sync the editor language across all collaborators
-  socket.on('language-change', async (data: { workspaceId: string, newLanguage: string }) => {
-    const { workspaceId, newLanguage } = data;
-    
-    // Broadcast the new language to everyone ELSE in the room
-    socket.to(workspaceId).emit('language-change', newLanguage);
+  const update: { code?: string; language?: string } = {};
+  const code = pendingCode.get(workspaceId);
+  const language = pendingLanguage.get(workspaceId);
 
-    try {
-      // Persist the language choice in the database
-      await Workspace.findByIdAndUpdate(workspaceId, { language: newLanguage });
-    } catch (err) {
-      console.error(`Failed to update language in database for workspace ${workspaceId}:`, err);
-    }
-  });
+  if (code !== undefined) {
+    update.code = code;
+    pendingCode.delete(workspaceId);
+  }
+  if (language !== undefined) {
+    update.language = language;
+    pendingLanguage.delete(workspaceId);
+  }
 
-  // Handle disconnection event to clean up orphaned sockets
-  socket.on('disconnect', () => {
-    console.log(`🔌 User disconnected: ${socket.id}`);
-  });
-});
+  if (Object.keys(update).length === 0) return;
 
-// Global Error Handler Middleware
-// Catches any unhandled errors in route handlers to prevent the server from crashing
-app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
-  console.error('Unhandled error:', err.stack);
-  res.status(500).send({ error: 'Internal Server Error' });
-});
-
-// Determine which port to run the server on (from .env or default to 5000)
-const PORT = process.env.PORT || 5000;
-
-/**
- * startServer()
- * 
- * An asynchronous function to first connect to the database, and only then
- * start the HTTP server listening for requests.
- */
-const startServer = async () => {
   try {
-    // Attempt Database connection
-    if (process.env.MONGO_URI && process.env.MONGO_URI !== 'your_mongodb_cluster_uri_here') {
-      await mongoose.connect(process.env.MONGO_URI);
-      console.log('✅ Successfully connected to MongoDB');
-    } else {
-      console.warn('⚠️ MONGO_URI is missing or placeholder. Starting server WITHOUT database connection.');
-    }
-
-    // Start listening for inbound connections
-    server.listen(PORT, () => {
-      console.log(`🚀 Server successfully running on port ${PORT}`);
-    });
-  } catch (error) {
-    console.error('❌ Failed to start the server:', error);
-    process.exit(1); // Force exit if we couldn't start properly
+    await Workspace.findByIdAndUpdate(workspaceId, update);
+  } catch (err) {
+    console.error(`Failed to persist workspace ${workspaceId}:`, err);
   }
 };
 
-// Execute the startup function
+const scheduleFlush = (workspaceId: string): void => {
+  if (flushTimers.has(workspaceId)) return; // a flush is already pending; it will pick up the latest
+  flushTimers.set(
+    workspaceId,
+    setTimeout(() => void flushWorkspace(workspaceId), env.persistIntervalMs)
+  );
+};
+
+/** Write everything still buffered. Used on shutdown so in-flight edits are not lost. */
+const flushAllPending = async (): Promise<void> => {
+  const ids = new Set([...pendingCode.keys(), ...pendingLanguage.keys()]);
+  for (const timer of flushTimers.values()) clearTimeout(timer);
+  flushTimers.clear();
+  await Promise.all([...ids].map((id) => flushWorkspace(id)));
+};
+
+/* ------------------------------------------------------------------------------------
+ * Socket.IO authentication
+ *
+ * Previously there was none at all: the connection handler accepted any client, and
+ * `code-change` wrote straight to the database with no token and no membership check.
+ * Anyone on the internet could join any workspace room by id to read every keystroke, or
+ * overwrite any workspace's stored code — bypassing the entire REST auth layer via the
+ * transport sitting next to it.
+ *
+ * Now: the handshake carries the same JWT the REST API uses and is rejected if invalid,
+ * and `join-workspace` verifies membership against the database. After that, room
+ * presence IS the authorisation record — subsequent events only need socket.rooms.has(),
+ * which is an in-memory Set lookup rather than a database round trip per keystroke.
+ * ---------------------------------------------------------------------------------- */
+
+interface AuthedSocket extends Socket {
+  data: { userId: string };
+}
+
+io.use((socket, next) => {
+  const token =
+    (socket.handshake.auth?.token as string | undefined) ||
+    (socket.handshake.headers.authorization?.startsWith('Bearer ')
+      ? socket.handshake.headers.authorization.slice('Bearer '.length)
+      : undefined);
+
+  const payload = verifyToken(token);
+  if (!payload) {
+    next(new Error('Unauthorized'));
+    return;
+  }
+
+  socket.data.userId = payload.userId;
+  next();
+});
+
+io.on('connection', (socket) => {
+  const { userId } = (socket as AuthedSocket).data;
+
+  socket.on('join-workspace', async (workspaceId: unknown) => {
+    if (typeof workspaceId !== 'string') return;
+
+    try {
+      const workspace = await Workspace.findById(workspaceId).select('members');
+
+      if (!workspace || !workspace.members.some((m) => String(m) === userId)) {
+        socket.emit('workspace-error', 'You are not a member of this workspace.');
+        return;
+      }
+
+      socket.join(workspaceId);
+      socket.emit('workspace-joined', workspaceId);
+    } catch (err) {
+      console.error(`join-workspace failed for ${workspaceId}:`, err);
+      socket.emit('workspace-error', 'Could not join workspace.');
+    }
+  });
+
+  socket.on('code-change', (data: { workspaceId?: unknown; newCode?: unknown }) => {
+    const { workspaceId, newCode } = data ?? {};
+    if (typeof workspaceId !== 'string' || typeof newCode !== 'string') return;
+
+    // Room membership was established by join-workspace, which checked the database.
+    if (!socket.rooms.has(workspaceId)) return;
+
+    socket.to(workspaceId).emit('code-change', newCode);
+
+    pendingCode.set(workspaceId, newCode);
+    scheduleFlush(workspaceId);
+  });
+
+  socket.on('language-change', (data: { workspaceId?: unknown; newLanguage?: unknown }) => {
+    const { workspaceId, newLanguage } = data ?? {};
+    if (typeof workspaceId !== 'string' || typeof newLanguage !== 'string') return;
+    if (!socket.rooms.has(workspaceId)) return;
+
+    socket.to(workspaceId).emit('language-change', newLanguage);
+
+    pendingLanguage.set(workspaceId, newLanguage);
+    scheduleFlush(workspaceId);
+  });
+
+  socket.on('disconnect', () => {
+    // Rooms are cleaned up by Socket.IO. Pending writes are keyed by workspace, not by
+    // socket, so they survive this and still flush.
+  });
+});
+
+// 404 for unmatched API routes, so a typo'd endpoint returns JSON rather than falling
+// through to the HTML that Nginx serves for everything else.
+app.use('/api', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'Not found' });
+});
+
+// Terminal error handler. Four arguments is what marks this as an error handler to Express.
+app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('Unhandled error:', err.stack);
+  if (res.headersSent) return;
+  res.status(500).json({ error: 'Internal Server Error' });
+});
+
+const startServer = async () => {
+  try {
+    if (env.mongoUri) {
+      await mongoose.connect(env.mongoUri);
+      console.log('Connected to MongoDB');
+    } else {
+      console.warn('MONGO_URI is missing or a placeholder. Starting WITHOUT a database.');
+    }
+
+    server.listen(env.port, () => {
+      console.log(`Server running on port ${env.port} (${env.nodeEnv})`);
+    });
+  } catch (error) {
+    console.error('Failed to start the server:', error);
+    process.exit(1);
+  }
+};
+
+/**
+ * Graceful shutdown. PM2 sends SIGINT on restart; without this, whatever the coalescer is
+ * holding at that moment is dropped, so a redeploy could silently discard the last couple
+ * of seconds of everyone's typing.
+ */
+const shutdown = async (signal: string) => {
+  console.log(`${signal} received, flushing pending writes...`);
+  try {
+    await flushAllPending();
+    await mongoose.connection.close();
+  } catch (err) {
+    console.error('Error during shutdown:', err);
+  } finally {
+    server.close(() => process.exit(0));
+    // Don't hang forever on lingering keep-alive connections.
+    setTimeout(() => process.exit(0), 5000).unref();
+  }
+};
+
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+
 startServer();

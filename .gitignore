@@ -17,6 +17,9 @@ build/
 backend/dist/
 frontend/dist/
 
+# TypeScript incremental build cache (was previously committed by mistake)
+*.tsbuildinfo
+
 # OS Specific
 .DS_Store
 Thumbs.db

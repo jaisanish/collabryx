@@ -2,6 +2,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { User, Settings, Moon, X, Info, LogOut } from 'lucide-react';
 import { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
+import api, { clearSession, USER_NAME_KEY } from '../services/api';
 
 interface SettingsDrawerProps {
   isOpen: boolean;
@@ -13,7 +14,8 @@ interface SettingsDrawerProps {
 
 export default function SettingsDrawer({ isOpen, onClose, initialTab, email, initial }: SettingsDrawerProps) {
   const [activeTab, setActiveTab] = useState<'profile' | 'settings'>(initialTab);
-  const [displayName, setDisplayName] = useState(localStorage.getItem('collabryx_name') || email.split('@')[0]);
+  const [displayName, setDisplayName] = useState(localStorage.getItem(USER_NAME_KEY) || email.split('@')[0]);
+  const [saveError, setSaveError] = useState('');
   const [theme, setTheme] = useState<'dark' | 'light'>(
     document.documentElement.classList.contains('dark') ? 'dark' : 'light'
   );
@@ -27,10 +29,32 @@ export default function SettingsDrawer({ isOpen, onClose, initialTab, email, ini
     }
   }, [initialTab, isOpen]);
 
-  const handleSaveName = () => {
+  /**
+   * Persist the display name to the server.
+   *
+   * This previously wrote to localStorage and ran a fake 800ms timer to make it look like
+   * a network call. The change was therefore invisible to collaborators and lost on any
+   * other device. It now goes through PATCH /api/auth/me and only caches locally after
+   * the server confirms.
+   */
+  const handleSaveName = async () => {
+    const trimmed = displayName.trim();
+    if (!trimmed) {
+      setSaveError('Display name cannot be empty.');
+      return;
+    }
+
     setIsSaving(true);
-    localStorage.setItem('collabryx_name', displayName);
-    setTimeout(() => setIsSaving(false), 800);
+    setSaveError('');
+    try {
+      const response = await api.patch('/auth/me', { name: trimmed });
+      localStorage.setItem(USER_NAME_KEY, response.data.user.name);
+      setDisplayName(response.data.user.name);
+    } catch (err: any) {
+      setSaveError(err.response?.data?.error || 'Could not save your name. Please try again.');
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const toggleTheme = () => {
@@ -131,13 +155,17 @@ export default function SettingsDrawer({ isOpen, onClose, initialTab, email, ini
                             value={displayName}
                             onChange={(e) => setDisplayName(e.target.value)}
                           />
-                          <button 
+                          <button
                             onClick={handleSaveName}
+                            disabled={isSaving}
                             className={`px-6 py-4 bg-primary text-background text-xs font-black uppercase tracking-widest rounded-2xl hover:scale-105 active:scale-95 transition-all ${isSaving ? 'opacity-50' : 'shadow-lg shadow-primary/20'}`}
                           >
-                            {isSaving ? 'Done' : 'Save'}
+                            {isSaving ? 'Saving...' : 'Save'}
                           </button>
                         </div>
+                        {saveError && (
+                          <p className="text-danger text-[10px] font-bold uppercase tracking-widest ml-1">{saveError}</p>
+                        )}
                       </div>
                     </div>
                   </motion.div>
@@ -179,8 +207,7 @@ export default function SettingsDrawer({ isOpen, onClose, initialTab, email, ini
 
                       <button 
                         onClick={() => {
-                          localStorage.removeItem('collabryx_token');
-                          localStorage.removeItem('collabryx_email');
+                          clearSession();
                           window.location.href = '/';
                         }}
                         className="w-full flex items-center justify-center gap-3 py-5 px-6 rounded-2xl bg-danger/10 hover:bg-danger/20 text-danger border border-danger/20 transition-all text-xs font-black uppercase tracking-[0.2em] mt-20"

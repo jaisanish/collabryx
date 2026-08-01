@@ -26,7 +26,30 @@ const ParticleLines = () => {
     return { positions: pos, velocities: vel };
   }, []);
 
-  const lineGeometry = useMemo(() => new THREE.BufferGeometry(), []);
+  /**
+   * Line vertices are written into one pre-allocated buffer that is reused every frame.
+   *
+   * The previous version built a JS array each frame and called
+   * `new THREE.Float32BufferAttribute(...)` inside useFrame — allocating a fresh typed
+   * array and a fresh GPU buffer 60 times a second, which is both constant GC pressure
+   * and a redundant upload. Now the attribute is created once and only its contents and
+   * draw range change.
+   *
+   * Capacity: worst case is every pair connected (n*(n-1)/2 segments, 2 vertices each,
+   * 3 floats per vertex). In practice only a fraction are ever within maxDistance, so the
+   * buffer is sized for a generous ceiling rather than the theoretical maximum.
+   */
+  const MAX_SEGMENTS = pointsCount * 8;
+
+  const lineGeometry = useMemo(() => {
+    const geometry = new THREE.BufferGeometry();
+    const buffer = new THREE.BufferAttribute(new Float32Array(MAX_SEGMENTS * 6), 3);
+    buffer.setUsage(THREE.DynamicDrawUsage); // hint: contents change every frame
+    geometry.setAttribute('position', buffer);
+    geometry.setDrawRange(0, 0);
+    return geometry;
+  }, [MAX_SEGMENTS]);
+
   const lineMaterial = useMemo(() => {
     return new THREE.LineBasicMaterial({ 
       color: 0x818cf8, // Linear-ish purple-blue
@@ -41,8 +64,11 @@ const ParticleLines = () => {
     if (!pointsRef.current || !linesRef.current) return;
 
     const positionsArray = pointsRef.current.geometry.attributes.position.array as Float32Array;
-    const linePositions = [];
+    const lineAttribute = lineGeometry.getAttribute('position') as THREE.BufferAttribute;
+    const linePositions = lineAttribute.array as Float32Array;
+    let writeIndex = 0;
     let vertexCount = 0;
+    const maxFloats = linePositions.length;
 
     // Viewport relative mouse target
     const mx = (mouse.x * viewport.width) / 2;
@@ -76,19 +102,21 @@ const ParticleLines = () => {
         const dz2 = positionsArray[i * 3 + 2] - positionsArray[j * 3 + 2];
         const dist = Math.sqrt(dx2 * dx2 + dy2 * dy2 + dz2 * dz2);
 
-        if (dist < maxDistance) {
-          linePositions.push(
-            positionsArray[i * 3], positionsArray[i * 3 + 1], positionsArray[i * 3 + 2],
-            positionsArray[j * 3], positionsArray[j * 3 + 1], positionsArray[j * 3 + 2]
-          );
+        if (dist < maxDistance && writeIndex + 6 <= maxFloats) {
+          linePositions[writeIndex++] = positionsArray[i * 3];
+          linePositions[writeIndex++] = positionsArray[i * 3 + 1];
+          linePositions[writeIndex++] = positionsArray[i * 3 + 2];
+          linePositions[writeIndex++] = positionsArray[j * 3];
+          linePositions[writeIndex++] = positionsArray[j * 3 + 1];
+          linePositions[writeIndex++] = positionsArray[j * 3 + 2];
           vertexCount += 2;
         }
       }
     }
 
-    // Force buffer updates
+    // Flag the reused buffers as dirty instead of replacing them.
     pointsRef.current.geometry.attributes.position.needsUpdate = true;
-    lineGeometry.setAttribute('position', new THREE.Float32BufferAttribute(linePositions, 3));
+    lineAttribute.needsUpdate = true;
     lineGeometry.setDrawRange(0, vertexCount);
   });
 

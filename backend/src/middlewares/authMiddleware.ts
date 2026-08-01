@@ -1,51 +1,65 @@
 /**
- * middlewares/auth.ts
- * 
- * This file contains custom Express middlewares.
- * Middlewares are functions that run during the request/response lifecycle.
- * They are typically used for validation, authentication, and modifying request objects.
+ * middlewares/authMiddleware.ts
+ *
+ * JWT verification for HTTP routes. The Socket.IO equivalent lives in server.ts and
+ * shares the same secret and payload shape via verifyToken() below.
  */
 
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
+import { env } from '../config/env';
 
-// Extend the Express Request type to include our custom user property
-// This allows us to attach the decoded JWT payload (like user ID) to the request
+// The only claim we put in a token. Typed so controllers stop doing `req.user as any`.
+export interface TokenPayload {
+  userId: string;
+}
+
 export interface AuthRequest extends Request {
-  user?: string | jwt.JwtPayload;
+  user?: TokenPayload;
 }
 
 /**
- * requireAuth Middleware
- * 
- * This middleware checks if an incoming HTTP request has a valid JWT token.
- * If the token is valid, it attaches the user data to `req.user` and calls next() to proceed.
- * If the token is missing or invalid, it immediately rejects the request with a 401 Unauthorized status.
+ * Verifies a token and returns its payload, or null if the token is missing,
+ * expired, tampered with, or does not carry a userId.
+ * Shared with the Socket.IO handshake so both transports authenticate identically.
+ */
+export const verifyToken = (token?: string): TokenPayload | null => {
+  if (!token) return null;
+  try {
+    const decoded = jwt.verify(token, env.jwtSecret);
+    if (typeof decoded === 'string' || !decoded || typeof decoded.userId !== 'string') {
+      return null;
+    }
+    return { userId: decoded.userId };
+  } catch {
+    return null;
+  }
+};
+
+export const signToken = (userId: string): string =>
+  jwt.sign({ userId }, env.jwtSecret, { expiresIn: env.jwtExpiresIn });
+
+/**
+ * requireAuth
+ *
+ * Rejects the request with 401 unless the Authorization header carries a valid
+ * `Bearer <jwt>`. On success `req.user` is populated for downstream handlers.
  */
 export const requireAuth = (req: AuthRequest, res: Response, next: NextFunction) => {
-  // Look for the Authorization header, which usually looks like "Bearer <token>"
   const authHeader = req.headers.authorization;
 
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-     res.status(401).json({ error: 'Unauthorized: No token provided' });
-     return;
+    res.status(401).json({ error: 'Unauthorized: No token provided' });
+    return;
   }
 
-  // Extract the token string itself
-  const token = authHeader.split(' ')[1];
+  const payload = verifyToken(authHeader.slice('Bearer '.length).trim());
 
-  try {
-    // Verify the token using our secret key. If it fails, an error is thrown.
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'fallback_secret');
-    
-    // Attach the decoded user payload to the request for the next handler to use
-    req.user = decoded;
-    
-    // Proceed to the actual route handler!
-    next();
-  } catch (err) {
-    // If the token is expired or altered, jwt.verify throws an error
+  if (!payload) {
     res.status(401).json({ error: 'Unauthorized: Invalid token' });
     return;
   }
+
+  req.user = payload;
+  next();
 };

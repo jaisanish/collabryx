@@ -4,7 +4,7 @@ import Editor from '@monaco-editor/react';
 import { io, Socket } from 'socket.io-client';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Trash2, History, ChevronRight, Copy, RefreshCw, Check, Plus, Moon, Sun, Play, Terminal, X, Zap } from 'lucide-react';
-import api from '../services/api';
+import api, { getToken, USER_ID_KEY } from '../services/api';
 import AvatarDropdown from '../components/AvatarDropdown';
 
 interface WorkspaceData {
@@ -43,11 +43,27 @@ const WorkspaceEditor = () => {
   const [copied, setCopied] = useState(false);
   const [isRegenerating, setIsRegenerating] = useState(false);
   const langRef = useRef<HTMLDivElement>(null);
-  const userId = localStorage.getItem('collabryx_userId') || '';
+  const userId = localStorage.getItem(USER_ID_KEY) || '';
 
   // Reference to the socket connection
   const socketRef = useRef<Socket | null>(null);
-  const isExternalChange = useRef<boolean>(false);
+
+  /**
+   * The last document content this client and the server agree on.
+   *
+   * This replaces an `isExternalChange` boolean flag. The flag was set before applying a
+   * remote update and cleared by the *next* onChange — but if the remote content happened
+   * to equal the current content, Monaco never fired onChange, so the flag stayed set and
+   * silently swallowed the user's next keystroke.
+   *
+   * Comparing values instead of tracking a mode is idempotent: a remote update can never
+   * leave the client in a stuck state, and a genuine local edit always differs from the
+   * last synced value, so it always broadcasts.
+   */
+  const lastSyncedCode = useRef<string>('');
+
+  // Real connection state, replacing a hardcoded "Live" badge.
+  const [isConnected, setIsConnected] = useState(false);
 
   // Execution State
   const [isExecuting, setIsExecuting] = useState(false);
@@ -88,6 +104,7 @@ const WorkspaceEditor = () => {
         const response = await api.get(`/workspaces/${id}`);
         setWorkspace(response.data.workspace);
         setCode(response.data.workspace.code || '');
+        lastSyncedCode.current = response.data.workspace.code || '';
         setLocalLanguage(response.data.workspace.language || 'javascript');
         setLoading(false);
       } catch (err: any) {
@@ -98,36 +115,75 @@ const WorkspaceEditor = () => {
 
     fetchWorkspace();
     fetchSnapshots();
-    
-    api.post(`/workspaces/${id}/join`).catch((e) => console.log('Already joined or error joining:', e));
 
+    // A POST to /workspaces/:id/join used to fire here. That route does not exist — the
+    // join endpoint is POST /workspaces/join and takes a joinCode — so it 404'd on every
+    // load, and the error was swallowed by a .catch that logged "Already joined".
+    // Membership is granted by the join-by-code flow on the dashboard; opening a
+    // workspace you are not a member of now correctly fails the fetch above.
   }, [id]);
 
   useEffect(() => {
     if (loading || error) return;
-    // Point the socket to the same host for production (proxied by Nginx)
-    socketRef.current = io();
-    socketRef.current.emit('join-workspace', id);
-    socketRef.current.on('code-change', (newCode: string) => {
-      isExternalChange.current = true;
+
+    // Same-origin: Nginx proxies /socket.io in production, Vite proxies it in development.
+    // The JWT travels in the handshake because the server now authenticates sockets — the
+    // connection is rejected outright without it.
+    const socket = io({ auth: { token: getToken() } });
+    socketRef.current = socket;
+
+    /**
+     * Join on every 'connect', not once on mount.
+     *
+     * Socket.IO reconnects automatically after a network blip, but it reconnects as a NEW
+     * socket that is not in any room. Emitting join-workspace only at mount meant that
+     * after any drop the client silently stopped receiving other people's edits, with no
+     * error and no indication in the UI. 'connect' fires on the initial connection and on
+     * every reconnection, so rejoining is automatic.
+     */
+    socket.on('connect', () => {
+      setIsConnected(true);
+      socket.emit('join-workspace', id);
+    });
+
+    socket.on('disconnect', () => setIsConnected(false));
+
+    socket.on('connect_error', (err) => {
+      setIsConnected(false);
+      console.error('Socket connection failed:', err.message);
+    });
+
+    // The server rejects join-workspace if the token's user is not a member.
+    socket.on('workspace-error', (message: string) => {
+      setIsConnected(false);
+      console.error('Workspace socket error:', message);
+    });
+
+    socket.on('code-change', (newCode: string) => {
+      lastSyncedCode.current = newCode;
       setCode(newCode);
     });
 
-    socketRef.current.on('language-change', (newLanguage: string) => {
+    socket.on('language-change', (newLanguage: string) => {
       setLocalLanguage(newLanguage);
     });
 
-    return () => { socketRef.current?.disconnect(); };
+    return () => {
+      socket.disconnect();
+      socketRef.current = null;
+    };
   }, [id, loading, error]);
 
   const handleEditorChange = (value: string | undefined) => {
-    const newValue = value || '';
-    if (!isExternalChange.current) {
-      setCode(newValue);
-      socketRef.current?.emit('code-change', { workspaceId: id, newCode: newValue });
-    } else {
-      isExternalChange.current = false;
-    }
+    const newValue = value ?? '';
+    setCode(newValue);
+
+    // Identical to the last synced value means this onChange was caused by applying a
+    // remote update, so re-broadcasting it would just echo it back.
+    if (newValue === lastSyncedCode.current) return;
+
+    lastSyncedCode.current = newValue;
+    socketRef.current?.emit('code-change', { workspaceId: id, newCode: newValue });
   };
 
   const handleSaveSnapshot = async (e: React.FormEvent) => {
@@ -164,7 +220,8 @@ const WorkspaceEditor = () => {
     try {
       const response = await api.post(`/snapshots/${snapshotId}/restore`);
       const restoredCode = response.data.restoredCode;
-      isExternalChange.current = true;
+      // The server already persisted this; broadcast it so collaborators see it live.
+      lastSyncedCode.current = restoredCode;
       setCode(restoredCode);
       socketRef.current?.emit('code-change', { workspaceId: id, newCode: restoredCode });
     } catch (err) {
@@ -341,10 +398,18 @@ const WorkspaceEditor = () => {
         </div>
         
         <div className="flex items-center gap-4">
-           {/* Online Status (Mock) */}
-           <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-400/5 border border-emerald-400/20 text-[11px] font-bold text-emerald-400">
-             <div className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-             Live
+           {/* Real socket connection state — previously this was a hardcoded "Live" badge
+               that stayed green even when the socket was dead. */}
+           <div
+             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-bold transition-colors ${
+               isConnected
+                 ? 'bg-emerald-400/5 border border-emerald-400/20 text-emerald-400'
+                 : 'bg-amber-400/5 border border-amber-400/20 text-amber-400'
+             }`}
+             title={isConnected ? 'Connected to the collaboration server' : 'Reconnecting — your edits are not being shared right now'}
+           >
+             <div className={`w-1.5 h-1.5 rounded-full ${isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+             {isConnected ? 'Live' : 'Offline'}
            </div>
 
            <button 

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
-import api from '../services/api';
+import api, { TOKEN_KEY, USER_ID_KEY, USER_NAME_KEY, USER_EMAIL_KEY } from '../services/api';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Mail, Lock, ArrowRight, ShieldCheck } from 'lucide-react';
 import CodeMockup from '../components/CodeMockup';
@@ -18,9 +18,16 @@ const Login = () => {
 
     try {
       const response = await api.post('/auth/login', formData);
-      const { token } = response.data;
-      localStorage.setItem('collabryx_token', token);
-      localStorage.setItem('collabryx_email', formData.email);
+      const { token, user } = response.data;
+
+      localStorage.setItem(TOKEN_KEY, token);
+      // The user id was never stored, but the workspace editor read it to decide whether
+      // to show the creator-only "regenerate join code" control — so that control was
+      // dead for everyone, including the owner. The login response already carried the id.
+      localStorage.setItem(USER_ID_KEY, user.id);
+      localStorage.setItem(USER_NAME_KEY, user.name);
+      localStorage.setItem(USER_EMAIL_KEY, user.email);
+
       navigate('/dashboard');
     } catch (err: any) {
       setError(err.response?.data?.error || 'Invalid identifier or passcode.');

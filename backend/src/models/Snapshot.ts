@@ -14,4 +14,7 @@ const SnapshotSchema: Schema = new Schema({
   savedAt: { type: Date, default: Date.now }
 });
 
+// Snapshots are always listed per workspace, newest first.
+SnapshotSchema.index({ workspaceId: 1, savedAt: -1 });
+
 export default mongoose.model<ISnapshot>('Snapshot', SnapshotSchema);

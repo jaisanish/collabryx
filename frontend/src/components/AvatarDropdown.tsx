@@ -3,14 +3,16 @@ import { useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { User, Settings, LogOut } from 'lucide-react';
 import SettingsDrawer from './SettingsDrawer';
+import { clearSession, USER_NAME_KEY, USER_EMAIL_KEY } from '../services/api';
 
 const AvatarDropdown = () => {
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
-  // Decode JWT or use a dummy for now.
-  const email = localStorage.getItem('collabryx_email') || 'User'; 
-  const initial = email.charAt(0).toUpperCase();
+  // Populated from the login response, which now returns the persisted user record.
+  const email = localStorage.getItem(USER_EMAIL_KEY) || 'User';
+  const name = localStorage.getItem(USER_NAME_KEY) || email;
+  const initial = name.charAt(0).toUpperCase();
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<'profile'|'settings'>('profile');
@@ -26,8 +28,7 @@ const AvatarDropdown = () => {
   }, []);
 
   const handleLogout = () => {
-    localStorage.removeItem('collabryx_token');
-    localStorage.removeItem('collabryx_email');
+    clearSession();
     navigate('/');
   };
 

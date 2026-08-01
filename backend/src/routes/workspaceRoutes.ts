@@ -1,33 +1,41 @@
 /**
  * routes/workspaceRoutes.ts
- * 
- * This file binds Workspace HTTP routes to the logic implemented in the controller.
- * All these routes fall under the protected umbrella via our JWT middleware.
+ *
+ * requireAuth is applied at the router level rather than per-route, so a route added to
+ * this file is protected by default and has to actively opt out of authentication.
  */
 
 import { Router } from 'express';
-import { createWorkspace, getWorkspace, joinWorkspace, getUserWorkspaces, deleteWorkspace, leaveWorkspace, regenerateJoinCode } from '../controllers/workspaceController';
+import {
+  createWorkspace,
+  getWorkspace,
+  joinWorkspace,
+  getUserWorkspaces,
+  deleteWorkspace,
+  leaveWorkspace,
+  regenerateJoinCode
+} from '../controllers/workspaceController';
 import { requireAuth } from '../middlewares/authMiddleware';
+import { rateLimit } from '../middlewares/rateLimit';
 
 const router = Router();
 
-// Apply requireAuth middleware to ALL routes within this router automatically.
-// This is a cleaner approach than inserting `requireAuth` individually onto each route.
 router.use(requireAuth);
 
-/**
- * Route Mapping:
- * GET  /api/workspaces        -> getUserWorkspaces
- * POST /api/workspaces        -> createWorkspace
- * GET  /api/workspaces/:id    -> getWorkspace
- * POST /api/workspaces/join -> joinWorkspace
- * DELETE /api/workspaces/:id  -> deleteWorkspace
- * POST /api/workspaces/:id/leave -> leaveWorkspace
- * PATCH /api/workspaces/:id/regenerate-code -> regenerateJoinCode
- */
+// Join codes are 6 characters from a 32-symbol alphabet (~10^9 combinations). That is
+// only meaningful protection if guesses are rate limited, so this is part of the entropy
+// argument, not a separate concern.
+const joinLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 20,
+  message: 'Too many join attempts. Please try again later.'
+});
+
+const createLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 30 });
+
 router.get('/', getUserWorkspaces);
-router.post('/', createWorkspace);
-router.post('/join', joinWorkspace);
+router.post('/', createLimiter, createWorkspace);
+router.post('/join', joinLimiter, joinWorkspace);
 router.get('/:id', getWorkspace);
 router.delete('/:id', deleteWorkspace);
 router.post('/:id/leave', leaveWorkspace);

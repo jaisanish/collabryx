@@ -1,31 +1,29 @@
 /**
  * routes/authRoutes.ts
- * 
- * This file binds HTTP routes related to authentication 
- * to their respective controller functions.
+ *
+ * Signup and login are the only unauthenticated endpoints in the application, which makes
+ * them the only ones an anonymous attacker can hammer — hence the tighter rate limits.
  */
 
 import { Router } from 'express';
-import { signup, login } from '../controllers/authController';
+import { signup, login, getMe, updateMe } from '../controllers/authController';
 import { requireAuth } from '../middlewares/authMiddleware';
+import { rateLimit } from '../middlewares/rateLimit';
 
 const router = Router();
 
-// Endpoint: POST /api/auth/signup
-// Handled by the 'signup' function exported from the auth controller
-router.post('/signup', signup);
-
-// Endpoint: POST /api/auth/login
-// Handled by the 'login' function exported from the auth controller
-router.post('/login', login);
-
-// Example of a Protected Route within the Auth module
-// Endpoint: GET /api/auth/me
-// The 'requireAuth' middleware will intercept the request and verify the JWT token
-// before executing the inline function.
-router.get('/me', requireAuth, (req, res) => {
-  // At this stage, req.user exists because requireAuth validated the JWT.
-  res.json({ message: 'You have verified your token successfully!', user: (req as any).user });
+// Keyed by IP (no user id exists yet on these routes). Blunt, but it turns credential
+// stuffing from "free" into "slow", which is the point.
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: 'Too many authentication attempts. Please try again later.'
 });
+
+router.post('/signup', authLimiter, signup);
+router.post('/login', authLimiter, login);
+
+router.get('/me', requireAuth, getMe);
+router.patch('/me', requireAuth, updateMe);
 
 export default router;

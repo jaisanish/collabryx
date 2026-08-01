@@ -41,10 +41,16 @@ then
     sudo sh get-docker.sh
     
     echo "⚙️ Configuring Docker permissions..."
+    # Group membership is the correct mechanism. A previous version of this script also ran
+    # `chmod 666 /var/run/docker.sock`, which makes the Docker socket world-writable —
+    # and write access to that socket is equivalent to root on the host, since it can start
+    # a container that mounts /. The chmod existed only to avoid logging out and back in;
+    # `sg docker` below achieves the same thing for this session without weakening the box.
     sudo usermod -aG docker ubuntu
-    # Fix permissions for the current session so PM2 can access it immediately
-    sudo chmod 666 /var/run/docker.sock
     rm get-docker.sh
+
+    echo "ℹ️  'ubuntu' was added to the docker group. The PM2 step below runs under a"
+    echo "   docker-group shell so this works immediately without a re-login."
 fi
 
 # Verify Docker installation
@@ -113,11 +119,23 @@ sudo chmod +x /home/ubuntu
 # 8. Start Backend with PM2
 echo "🔥 Launching backend with PM2..."
 cd ..
-pm2 start deploy/ecosystem.config.js --env production
+
+# Fail early with a clear message rather than letting the backend exit on a missing secret.
+if [ ! -f backend/.env ]; then
+    echo "❌ ERROR: backend/.env is missing. Copy .env.example and fill in MONGO_URI and JWT_SECRET."
+    exit 1
+fi
+if ! grep -q '^JWT_SECRET=.\+' backend/.env; then
+    echo "❌ ERROR: JWT_SECRET is not set in backend/.env. The backend refuses to start without it."
+    exit 1
+fi
+
+# `sg docker` runs this command with the docker group active, so PM2 inherits access to
+# the Docker socket on a first install without needing a re-login.
+sg docker -c "pm2 start deploy/ecosystem.config.js --env production"
 pm2 save
 sudo pm2 startup systemd -u ubuntu --hp /home/ubuntu
 
 echo "✅ Collabryx deployment complete!"
 echo "📍 Port 80 (HTTP) is now proxied to Node.js on port 3000."
-echo "⚠️ IMPORTANT: Ensure your backend/.env contains MONGO_URI and JWT_SECRET!"
 echo "✨ Visit your EC2 Public IP to start collaborating."

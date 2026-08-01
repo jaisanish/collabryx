@@ -46,4 +46,9 @@ const WorkspaceSchema: Schema = new Schema({
   createdAt: { type: Date, default: Date.now }
 });
 
+// The dashboard's only query is find({ members: userId }).sort({ createdAt: -1 }).
+// Without this it is a full collection scan on every dashboard load; the compound index
+// covers both the filter and the sort.
+WorkspaceSchema.index({ members: 1, createdAt: -1 });
+
 export default mongoose.model<IWorkspace>('Workspace', WorkspaceSchema);
